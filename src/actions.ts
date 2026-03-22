@@ -18,7 +18,7 @@ interface AcceptedRequest extends PendingRequest {
 
 async function acceptFirstRequest(page: Page): Promise<boolean> {
   try {
-    const btn = await page.$('.invitation-card__action-btn--accept, [data-testid="invitation-accept-btn"]');
+    const btn = await page.$('button[aria-label*="Accept"][aria-label*="invitation"]');
     if (!btn) return false;
 
     const box = await btn.boundingBox();
@@ -37,7 +37,7 @@ async function acceptFirstRequest(page: Page): Promise<boolean> {
     logger.error('Failed to click accept button', { error: (err as Error).message });
     try {
       await new Promise(r => setTimeout(r, 3000));
-      const btn = await page.$('.invitation-card__action-btn--accept, [data-testid="invitation-accept-btn"]');
+      const btn = await page.$('button[aria-label*="Accept"][aria-label*="invitation"]');
       if (!btn) return false;
       await btn.click();
       await humanDelay(1000, 2000);
@@ -65,15 +65,22 @@ async function sendDM(page: Page, profileUrl: string, message: string): Promise<
     });
     await humanDelay(2000, 3000);
 
-    const messageBtn = await page.$('button[aria-label*="Message"], .pvs-profile-actions__action--message');
+    // Wait for page to fully load and find the Message button
+    await page.waitForSelector('button[aria-label*="Message"]', { timeout: 10000 }).catch(() => null);
+    const messageBtn = await page.$('button[aria-label*="Message"]');
     if (!messageBtn) {
       logger.warn('Message button not found on profile', { profileUrl });
       return false;
     }
-    await messageBtn.click();
-    await humanDelay(1500, 2500);
 
-    const composeBox = await page.$('div[role="textbox"][contenteditable="true"], .msg-form__contenteditable');
+    // Scroll into view and click with human-like behavior
+    await messageBtn.scrollIntoViewIfNeeded();
+    await humanDelay(500, 1000);
+    await messageBtn.click();
+    await humanDelay(2000, 3000);
+
+    // Wait for compose box to appear
+    const composeBox = await page.waitForSelector('div[role="textbox"][contenteditable="true"]', { timeout: 10000 }).catch(() => null);
     if (!composeBox) {
       logger.warn('Message compose box not found', { profileUrl });
       return false;
@@ -83,7 +90,8 @@ async function sendDM(page: Page, profileUrl: string, message: string): Promise<
     await page.keyboard.type(message, { delay: 30 + Math.random() * 50 });
     await humanDelay(500, 1000);
 
-    const sendBtn = await page.$('button[type="submit"].msg-form__send-button, button.msg-form__send-button');
+    // Find and click Send button
+    const sendBtn = await page.$('button[aria-label="Send"], button.msg-form__send-button, button[type="submit"][class*="msg-form"]');
     if (!sendBtn) {
       logger.warn('Send button not found', { profileUrl });
       return false;
