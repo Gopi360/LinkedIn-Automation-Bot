@@ -1,0 +1,179 @@
+import type { Page } from 'playwright-core';
+import { logger } from './logger';
+import { config } from './config';
+import { humanDelay } from './browser';
+import { buildIcebreaker } from './message';
+import { isAlreadyProcessed, insertConnection, getTodayAcceptedCount } from './db';
+import type { PendingRequest } from './scraper';
+
+export interface CycleResult {
+  acceptedCount: number;
+  messagesSent: number;
+  errors: string[];
+}
+
+interface AcceptedRequest extends PendingRequest {
+  messageSent: boolean;
+}
+
+async function acceptFirstRequest(page: Page): Promise<boolean> {
+  try {
+    const btn = await page.$('.invitation-card__action-btn--accept, [data-testid="invitation-accept-btn"]');
+    if (!btn) return false;
+
+    const box = await btn.boundingBox();
+    if (!box) return false;
+
+    await page.mouse.move(
+      box.x + box.width * (0.3 + Math.random() * 0.4),
+      box.y + box.height * (0.3 + Math.random() * 0.4),
+      { steps: 8 + Math.floor(Math.random() * 5) }
+    );
+    await humanDelay(300, 800);
+    await btn.click();
+    await humanDelay(1000, 2000);
+    return true;
+  } catch (err) {
+    logger.error('Failed to click accept button', { error: (err as Error).message });
+    try {
+      await new Promise(r => setTimeout(r, 3000));
+      const btn = await page.$('.invitation-card__action-btn--accept, [data-testid="invitation-accept-btn"]');
+      if (!btn) return false;
+      await btn.click();
+      await humanDelay(1000, 2000);
+      return true;
+    } catch (retryErr) {
+      logger.error('Accept retry also failed', { error: (retryErr as Error).message });
+      return false;
+    }
+  }
+}
+
+async function sendDM(page: Page, profileUrl: string, message: string): Promise<boolean> {
+  try {
+    const profilePath = profileUrl.startsWith('http') ? new URL(profileUrl).pathname : profileUrl;
+
+    await page.goto(`https://www.linkedin.com${profilePath}`, {
+      waitUntil: 'domcontentloaded',
+      timeout: 30000,
+    });
+    await humanDelay(2000, 3000);
+
+    const messageBtn = await page.$('button[aria-label*="Message"], .pvs-profile-actions__action--message');
+    if (!messageBtn) {
+      logger.warn('Message button not found on profile', { profileUrl });
+      return false;
+    }
+    await messageBtn.click();
+    await humanDelay(1500, 2500);
+
+    const composeBox = await page.$('div[role="textbox"][contenteditable="true"], .msg-form__contenteditable');
+    if (!composeBox) {
+      logger.warn('Message compose box not found', { profileUrl });
+      return false;
+    }
+    await composeBox.click();
+    await humanDelay(300, 600);
+    await page.keyboard.type(message, { delay: 30 + Math.random() * 50 });
+    await humanDelay(500, 1000);
+
+    if (config.dryRun) {
+      logger.info('DRY RUN: Would send DM', { profileUrl, message: message.substring(0, 50) });
+      return true;
+    }
+
+    const sendBtn = await page.$('button[type="submit"].msg-form__send-button, button.msg-form__send-button');
+    if (!sendBtn) {
+      logger.warn('Send button not found', { profileUrl });
+      return false;
+    }
+    await sendBtn.click();
+    await humanDelay(1000, 2000);
+
+    logger.info('DM sent', { profileUrl });
+    return true;
+  } catch (err) {
+    logger.error('Failed to send DM', { profileUrl, error: (err as Error).message });
+    return false;
+  }
+}
+
+export async function processRequests(page: Page, requests: PendingRequest[]): Promise<CycleResult> {
+  const result: CycleResult = { acceptedCount: 0, messagesSent: 0, errors: [] };
+
+  const dailyCount = getTodayAcceptedCount();
+  const dailyRemaining = config.limits.maxAcceptsPerDay - dailyCount;
+  const maxThisRun = Math.min(config.limits.maxAcceptsPerRun, dailyRemaining);
+
+  if (maxThisRun <= 0) {
+    logger.info('Daily accept limit reached, skipping this cycle');
+    return result;
+  }
+
+  // PHASE 1: Accept requests on the invitation-manager page
+  const accepted: AcceptedRequest[] = [];
+  let processed = 0;
+
+  for (const req of requests) {
+    if (processed >= maxThisRun) break;
+
+    if (isAlreadyProcessed(req.profileUrl)) {
+      logger.info('Already processed, skipping', { profileUrl: req.profileUrl });
+      continue;
+    }
+
+    if (config.dryRun) {
+      logger.info('DRY RUN: Would accept request', { name: req.name, profileUrl: req.profileUrl });
+      accepted.push({ ...req, messageSent: false });
+    } else {
+      const success = await acceptFirstRequest(page);
+      if (!success) {
+        result.errors.push(`Failed to accept: ${req.profileUrl}`);
+        continue;
+      }
+      accepted.push({ ...req, messageSent: false });
+    }
+
+    result.acceptedCount++;
+    processed++;
+    await humanDelay();
+  }
+
+  // PHASE 2: Send DMs by navigating to each profile
+  for (const req of accepted) {
+    if (req.hasNote) {
+      logger.info('Request has note, skipping DM', { name: req.name });
+      insertConnection({
+        profileUrl: req.profileUrl,
+        name: req.name,
+        headline: req.headline,
+        hadNote: true,
+        messageSent: false,
+      });
+      continue;
+    }
+
+    const firstName = req.name?.split(' ')[0] || undefined;
+    const message = buildIcebreaker(firstName);
+    const sent = await sendDM(page, req.profileUrl, message);
+    if (sent) result.messagesSent++;
+
+    insertConnection({
+      profileUrl: req.profileUrl,
+      name: req.name,
+      headline: req.headline,
+      hadNote: false,
+      messageSent: sent,
+    });
+
+    await humanDelay();
+  }
+
+  logger.info('Cycle processing complete', {
+    accepted: result.acceptedCount,
+    messages: result.messagesSent,
+    errors: result.errors.length,
+  });
+
+  return result;
+}
