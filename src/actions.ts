@@ -65,15 +65,21 @@ async function sendDM(page: Page, profileUrl: string, message: string): Promise<
     });
     await humanDelay(2000, 3000);
 
-    // Wait for page to fully load and find the Message button
+    // Find the VISIBLE Message button (LinkedIn renders multiple, only one is visible)
     await page.waitForSelector('button[aria-label*="Message"]', { timeout: 10000 }).catch(() => null);
-    const messageBtn = await page.$('button[aria-label*="Message"]');
+    const msgBtns = await page.$$('button[aria-label*="Message"]');
+    let messageBtn = null;
+    for (const btn of msgBtns) {
+      if (await btn.isVisible()) {
+        messageBtn = btn;
+        break;
+      }
+    }
     if (!messageBtn) {
-      logger.warn('Message button not found on profile', { profileUrl });
+      logger.warn('No visible Message button on profile', { profileUrl });
       return false;
     }
 
-    // Scroll into view and click with human-like behavior
     await messageBtn.scrollIntoViewIfNeeded();
     await humanDelay(500, 1000);
     await messageBtn.click();
@@ -90,8 +96,18 @@ async function sendDM(page: Page, profileUrl: string, message: string): Promise<
     await page.keyboard.type(message, { delay: 30 + Math.random() * 50 });
     await humanDelay(500, 1000);
 
-    // Find and click Send button
-    const sendBtn = await page.$('button[aria-label="Send"], button.msg-form__send-button, button[type="submit"][class*="msg-form"]');
+    // Find Send button — try aria-label first, then scan by text content
+    let sendBtn = await page.$('button[aria-label="Send"]');
+    if (!sendBtn) {
+      const allBtns = await page.$$('button');
+      for (const b of allBtns) {
+        const text = await b.textContent().catch(() => '');
+        if (text && text.trim() === 'Send') {
+          sendBtn = b;
+          break;
+        }
+      }
+    }
     if (!sendBtn) {
       logger.warn('Send button not found', { profileUrl });
       return false;
