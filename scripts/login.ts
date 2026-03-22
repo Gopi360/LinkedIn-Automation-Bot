@@ -30,11 +30,20 @@ async function manualLogin() {
   await page.goto('https://www.linkedin.com/login');
 
   console.log('Waiting for you to log in...');
-  console.log('Once you see the LinkedIn feed, press Enter here to save cookies.');
+  console.log('Will auto-detect when you reach the LinkedIn feed...');
 
-  await new Promise<void>((resolve) => {
-    process.stdin.once('data', () => resolve());
-  });
+  // Poll until URL shows logged-in state (feed or mynetwork)
+  for (let i = 0; i < 120; i++) {
+    await new Promise(r => setTimeout(r, 3000));
+    const currentUrl = page.url();
+    if (currentUrl.includes('/feed') || currentUrl.includes('/mynetwork')) {
+      console.log('Login detected!');
+      break;
+    }
+    if (i % 10 === 0 && i > 0) {
+      console.log(`Still waiting... (${i * 3}s elapsed)`);
+    }
+  }
 
   const url = page.url();
   if (url.includes('/feed') || url.includes('/mynetwork')) {
