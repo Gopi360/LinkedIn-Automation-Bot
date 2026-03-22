@@ -97,8 +97,8 @@ export async function runLinkedInCycle(): Promise<CycleResult> {
   return runCycle();
 }
 
-export function startScheduler(): void {
-  initDb();
+export async function startScheduler(): Promise<void> {
+  await initDb();
 
   logger.info('Starting LinkedIn automation scheduler', {
     interval: config.schedule.cronInterval,

@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import initSqlJs, { type Database as SqlJsDatabase } from 'sql.js';
 import { config } from './config';
 import { logger } from './logger';
 import fs from 'fs';
@@ -9,13 +9,25 @@ if (!fs.existsSync(dataDir)) {
   fs.mkdirSync(dataDir, { recursive: true });
 }
 
-const db = new Database(config.paths.dbFile);
+let db: SqlJsDatabase;
 
-// Enable WAL mode for better concurrent read performance
-db.pragma('journal_mode = WAL');
+function saveDb(): void {
+  const data = db.export();
+  fs.writeFileSync(config.paths.dbFile, Buffer.from(data));
+}
 
-export function initDb(): void {
-  db.exec(`
+// Must be called before any DB operation
+export async function initDb(): Promise<void> {
+  const SQL = await initSqlJs();
+
+  if (fs.existsSync(config.paths.dbFile)) {
+    const buffer = fs.readFileSync(config.paths.dbFile);
+    db = new SQL.Database(buffer);
+  } else {
+    db = new SQL.Database();
+  }
+
+  db.run(`
     CREATE TABLE IF NOT EXISTS connections (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       profile_url TEXT UNIQUE,
@@ -35,6 +47,7 @@ export function initDb(): void {
       session_status TEXT
     );
   `);
+  saveDb();
   logger.info('Database initialized');
 }
 
@@ -47,21 +60,26 @@ export interface ConnectionRecord {
 }
 
 export function isAlreadyProcessed(profileUrl: string): boolean {
-  const row = db.prepare('SELECT 1 FROM connections WHERE profile_url = ?').get(profileUrl);
-  return !!row;
+  const stmt = db.prepare('SELECT 1 FROM connections WHERE profile_url = ?');
+  stmt.bind([profileUrl]);
+  const hasRow = stmt.step();
+  stmt.free();
+  return hasRow;
 }
 
 export function insertConnection(record: ConnectionRecord): void {
-  db.prepare(`
-    INSERT OR IGNORE INTO connections (profile_url, name, headline, had_note, message_sent)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(
-    record.profileUrl,
-    record.name,
-    record.headline,
-    record.hadNote ? 1 : 0,
-    record.messageSent ? 1 : 0
+  db.run(
+    `INSERT OR IGNORE INTO connections (profile_url, name, headline, had_note, message_sent)
+     VALUES (?, ?, ?, ?, ?)`,
+    [
+      record.profileUrl,
+      record.name,
+      record.headline,
+      record.hadNote ? 1 : 0,
+      record.messageSent ? 1 : 0,
+    ]
   );
+  saveDb();
 }
 
 export interface RunLog {
@@ -72,19 +90,24 @@ export interface RunLog {
 }
 
 export function insertRunLog(log: RunLog): void {
-  db.prepare(`
-    INSERT INTO run_logs (accepted_count, messages_sent, errors, session_status)
-    VALUES (?, ?, ?, ?)
-  `).run(log.acceptedCount, log.messagesSent, log.errors, log.sessionStatus);
+  db.run(
+    `INSERT INTO run_logs (accepted_count, messages_sent, errors, session_status)
+     VALUES (?, ?, ?, ?)`,
+    [log.acceptedCount, log.messagesSent, log.errors, log.sessionStatus]
+  );
+  saveDb();
 }
 
 export function getTodayAcceptedCount(): number {
-  const row = db.prepare(`
+  const stmt = db.prepare(`
     SELECT COALESCE(SUM(accepted_count), 0) as total
     FROM run_logs
     WHERE date(run_at) = date('now')
-  `).get() as { total: number };
-  return row.total;
+  `);
+  stmt.step();
+  const row = stmt.getAsObject();
+  stmt.free();
+  return (row.total as number) || 0;
 }
 
 export interface DailyStats {
@@ -96,48 +119,69 @@ export interface DailyStats {
 }
 
 export function getDailyStats(): DailyStats {
-  const runStats = db.prepare(`
+  const runStmt = db.prepare(`
     SELECT
       COALESCE(SUM(accepted_count), 0) as accepted,
       COALESCE(SUM(messages_sent), 0) as messages_sent
     FROM run_logs
     WHERE date(run_at) = date('now')
-  `).get() as { accepted: number; messages_sent: number };
+  `);
+  runStmt.step();
+  const runStats = runStmt.getAsObject() as { accepted: number; messages_sent: number };
+  runStmt.free();
 
-  const skipped = db.prepare(`
+  const skipStmt = db.prepare(`
     SELECT COUNT(*) as count FROM connections
     WHERE had_note = 1 AND date(accepted_at) = date('now')
-  `).get() as { count: number };
+  `);
+  skipStmt.step();
+  const skipped = skipStmt.getAsObject() as { count: number };
+  skipStmt.free();
 
-  const total = db.prepare('SELECT COUNT(*) as count FROM connections').get() as { count: number };
+  const totalStmt = db.prepare('SELECT COUNT(*) as count FROM connections');
+  totalStmt.step();
+  const total = totalStmt.getAsObject() as { count: number };
+  totalStmt.free();
 
-  const errorRows = db.prepare(`
+  const errorStmt = db.prepare(`
     SELECT errors FROM run_logs
     WHERE date(run_at) = date('now') AND errors IS NOT NULL AND errors != ''
-  `).all() as { errors: string }[];
+  `);
+  const errors: string[] = [];
+  while (errorStmt.step()) {
+    const row = errorStmt.getAsObject() as { errors: string };
+    errors.push(row.errors);
+  }
+  errorStmt.free();
 
   return {
-    accepted: runStats.accepted,
-    messagesSent: runStats.messages_sent,
-    skippedWithNotes: skipped.count,
-    totalConnections: total.count,
-    errors: errorRows.map(r => r.errors),
+    accepted: runStats.accepted || 0,
+    messagesSent: runStats.messages_sent || 0,
+    skippedWithNotes: skipped.count || 0,
+    totalConnections: total.count || 0,
+    errors,
   };
 }
 
 export function getRecentConnections(limit: number = 20): ConnectionRecord[] {
-  const rows = db.prepare(`
+  const stmt = db.prepare(`
     SELECT profile_url, name, headline, had_note, message_sent
     FROM connections ORDER BY accepted_at DESC LIMIT ?
-  `).all(limit) as any[];
-
-  return rows.map(r => ({
-    profileUrl: r.profile_url,
-    name: r.name,
-    headline: r.headline,
-    hadNote: !!r.had_note,
-    messageSent: !!r.message_sent,
-  }));
+  `);
+  stmt.bind([limit]);
+  const rows: ConnectionRecord[] = [];
+  while (stmt.step()) {
+    const r = stmt.getAsObject() as any;
+    rows.push({
+      profileUrl: r.profile_url,
+      name: r.name,
+      headline: r.headline,
+      hadNote: !!r.had_note,
+      messageSent: !!r.message_sent,
+    });
+  }
+  stmt.free();
+  return rows;
 }
 
 export function getStats() {
