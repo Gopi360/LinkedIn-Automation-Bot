@@ -4,6 +4,10 @@
 
 A Node.js/TypeScript bot that runs every 15 minutes via node-cron (supervised by PM2), automating LinkedIn connection request management. This is the first standalone module of **April** — Gopi's personal AI assistant (JARVIS-style). Built to work independently now, and be importable by the April core later.
 
+### Runtime Model
+
+This is a **persistent long-running Node.js process** with internal scheduling via `node-cron`. PM2 is only the process supervisor (restart on crash, log management). The bot does NOT exit after each cycle — it stays alive and node-cron triggers cycles internally. This allows in-memory state for the circuit breaker, run lock, and digest scheduling.
+
 ## Core Behavior
 
 1. Launch stealth Playwright browser → validate cookie session → auto re-login if expired (with CAPTCHA detection fallback)
@@ -46,6 +50,7 @@ linkedin-automation/
 │   └── login.ts              # One-time manual login helper to generate cookies
 ├── .env                      # Secrets + config (gitignored)
 ├── .env.example              # Template showing required env vars
+├── .gitignore                # Ignore data/, .env, node_modules/, dist/
 ├── ecosystem.config.js       # PM2 supervisor config
 ├── tsconfig.json
 └── package.json
@@ -56,10 +61,10 @@ linkedin-automation/
 | Module | Responsibility |
 |---|---|
 | `index.ts` | Entry point, starts scheduler, exports public API for April integration |
-| `scheduler.ts` | node-cron 15-min cycle, run lock (no overlapping), circuit breaker |
+| `scheduler.ts` | node-cron 15-min cycle + separate daily digest cron (`0 21 * * *`), run lock (no overlapping), circuit breaker |
 | `browser.ts` | Launch/close Playwright-extra with stealth plugin, browser args |
 | `session.ts` | Cookie load/save/validate, auto re-login with credentials, CAPTCHA/challenge detection, retry with backoff |
-| `scraper.ts` | Navigate to invitation-manager, extract pending requests (name, headline, profileUrl, hasNote) |
+| `scraper.ts` | Navigate to invitation-manager, extract pending requests (name, headline, profileUrl, hasNote). Detect `hasNote` by checking for message/note preview text element in the invitation card DOM — exact selector TBD during implementation as LinkedIn DOM may vary. |
 | `actions.ts` | Accept connection + send DM with human-like delays and mouse movement |
 | `message.ts` | Build icebreaker text — with name, without name, skip if has note |
 | `db.ts` | SQLite CRUD — connections table, run_logs table, dedup checks, stats queries |
@@ -98,6 +103,7 @@ node-cron triggers cycle
         │
         ▼
   Scrape pending requests → list of { name?, headline?, profileUrl, hasNote }
+  (hasNote detected by checking for message preview text or "message" indicator in invitation card DOM)
         │
         ▼
   For each request (max 10 per run):
@@ -120,7 +126,7 @@ node-cron triggers cycle
   Close browser
         │
         ▼
-  Check if daily digest time (9 PM) → send Telegram summary
+  Separate node-cron job at 0 21 * * * → send Telegram daily digest
         │
         ▼
   Cycle complete → wait for next cron trigger
@@ -248,7 +254,7 @@ DAILY_DIGEST_HOUR=21
 ### Safety Mechanisms
 
 - **Circuit breaker:** 3 consecutive full cycle failures → pause bot for 1 hour, send alert
-- **Rate limiting:** Max 10 accepts per run, even if 50+ pending
+- **Rate limiting:** Max 10 accepts per run, even if 50+ pending. Daily cap of 50 total accepts tracked via `run_logs` — stops processing if daily cap reached.
 - **Run lock:** Only one cycle at a time. If a cycle exceeds 15 min, next trigger skips.
 - **Graceful shutdown:** Always close browser on any unhandled error. No orphaned Chromium processes.
 
@@ -274,9 +280,11 @@ DAILY_DIGEST_HOUR=21
 - **Total peak:** ~600 MB RAM, ~1 GB disk — well within server capacity
 
 ### Deployment Notes
-- Install only Chromium: `npx playwright install chromium`
+- Install Chromium + system dependencies: `npx playwright install chromium && npx playwright install-deps chromium`
 - PM2 as process supervisor (auto-restart on crash)
 - Log rotation to prevent disk fill
+- Set `DRY_RUN=true` in `.env` for first deployment — scrapes and logs but does not click Accept or send DMs. Validate selectors before going live.
+- All timestamps stored in UTC. `DAILY_DIGEST_HOUR` is interpreted in the server's local timezone — set server TZ to match Gopi's timezone (IST: `Asia/Kolkata`) or use UTC and adjust the hour accordingly.
 
 ### `.env.example`
 ```
@@ -286,7 +294,9 @@ TELEGRAM_BOT_TOKEN=
 TELEGRAM_CHAT_ID=
 DAILY_DIGEST_HOUR=21
 MAX_ACCEPTS_PER_RUN=10
+MAX_ACCEPTS_PER_DAY=50
 CRON_INTERVAL=*/15 * * * *
+DRY_RUN=false
 HUMAN_DELAY_MIN=2000
 HUMAN_DELAY_MAX=6000
 ```
