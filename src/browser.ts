@@ -1,5 +1,5 @@
 import { chromium } from 'playwright-extra';
-import StealthPlugin from 'playwright-extra-plugin-stealth';
+import StealthPlugin from 'puppeteer-extra-plugin-stealth';
 import type { BrowserContext, Page, Browser } from 'playwright-core';
 import { logger } from './logger';
 import { config } from './config';
