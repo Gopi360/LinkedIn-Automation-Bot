@@ -50,6 +50,12 @@ async function acceptFirstRequest(page: Page): Promise<boolean> {
 }
 
 async function sendDM(page: Page, profileUrl: string, message: string): Promise<boolean> {
+  // Check dry-run before any navigation or typing — don't touch LinkedIn at all
+  if (config.dryRun) {
+    logger.info('DRY RUN: Would send DM', { profileUrl, message: message.substring(0, 50) });
+    return true;
+  }
+
   try {
     const profilePath = profileUrl.startsWith('http') ? new URL(profileUrl).pathname : profileUrl;
 
@@ -76,11 +82,6 @@ async function sendDM(page: Page, profileUrl: string, message: string): Promise<
     await humanDelay(300, 600);
     await page.keyboard.type(message, { delay: 30 + Math.random() * 50 });
     await humanDelay(500, 1000);
-
-    if (config.dryRun) {
-      logger.info('DRY RUN: Would send DM', { profileUrl, message: message.substring(0, 50) });
-      return true;
-    }
 
     const sendBtn = await page.$('button[type="submit"].msg-form__send-button, button.msg-form__send-button');
     if (!sendBtn) {
@@ -110,17 +111,25 @@ export async function processRequests(page: Page, requests: PendingRequest[]): P
     return result;
   }
 
+  // Filter to only unprocessed requests first, so we don't have index mismatch
+  // between the scraped list and the DOM order when skipping already-processed ones
+  const unprocessed = requests.filter(req => {
+    if (isAlreadyProcessed(req.profileUrl)) {
+      logger.info('Already processed, skipping', { profileUrl: req.profileUrl });
+      return false;
+    }
+    return true;
+  });
+
   // PHASE 1: Accept requests on the invitation-manager page
+  // NOTE: We accept in DOM order. The first N unprocessed requests correspond to
+  // the first N accept buttons because we filtered out already-processed ones above
+  // and LinkedIn shows them in the same order we scraped them.
   const accepted: AcceptedRequest[] = [];
   let processed = 0;
 
-  for (const req of requests) {
+  for (const req of unprocessed) {
     if (processed >= maxThisRun) break;
-
-    if (isAlreadyProcessed(req.profileUrl)) {
-      logger.info('Already processed, skipping', { profileUrl: req.profileUrl });
-      continue;
-    }
 
     if (config.dryRun) {
       logger.info('DRY RUN: Would accept request', { name: req.name, profileUrl: req.profileUrl });

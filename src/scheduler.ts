@@ -1,4 +1,4 @@
-import cron from 'node-cron';
+import cron, { type ScheduledTask } from 'node-cron';
 import { config } from './config';
 import { logger } from './logger';
 import { launchBrowser, closeBrowser } from './browser';
@@ -12,6 +12,8 @@ let isRunning = false;
 let consecutiveFailures = 0;
 let isPaused = false;
 let pauseTimeout: NodeJS.Timeout | null = null;
+let cycleCronTask: ScheduledTask | null = null;
+let digestCronTask: ScheduledTask | null = null;
 
 async function runCycle(): Promise<CycleResult> {
   const cycleResult: CycleResult = { acceptedCount: 0, messagesSent: 0, errors: [] };
@@ -109,14 +111,14 @@ export function startScheduler(): void {
     logger.warn('DRY RUN MODE — no actions will be taken');
   }
 
-  cron.schedule(config.schedule.cronInterval, () => {
+  cycleCronTask = cron.schedule(config.schedule.cronInterval, () => {
     runCycle().catch(err => {
       logger.error('Unhandled error in scheduled cycle', { error: (err as Error).message });
     });
   });
 
   const digestCron = `0 ${config.schedule.dailyDigestHour} * * *`;
-  cron.schedule(digestCron, async () => {
+  digestCronTask = cron.schedule(digestCron, async () => {
     try {
       const stats = getDailyStats();
       const sessionStatus = isPaused ? 'Paused (circuit breaker)' : 'Healthy';
@@ -133,6 +135,14 @@ export function startScheduler(): void {
 }
 
 export function stopScheduler(): void {
+  if (cycleCronTask) {
+    cycleCronTask.stop();
+    cycleCronTask = null;
+  }
+  if (digestCronTask) {
+    digestCronTask.stop();
+    digestCronTask = null;
+  }
   if (pauseTimeout) {
     clearTimeout(pauseTimeout);
     pauseTimeout = null;
