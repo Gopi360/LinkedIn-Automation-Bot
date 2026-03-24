@@ -3,4 +3,6 @@ dist/
 data/
 .env
 *.log
-.claude/
+.claude/docs/
+Plan_From_Claude.md
+scripts/debug-scraper.ts
