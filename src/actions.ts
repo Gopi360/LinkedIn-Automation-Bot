@@ -65,28 +65,51 @@ async function sendDM(page: Page, profileUrl: string, message: string): Promise<
     });
     await humanDelay(2000, 3000);
 
-    // Find the VISIBLE Message button (LinkedIn renders multiple, only one is visible)
-    await page.waitForSelector('button[aria-label*="Message"]', { timeout: 10000 }).catch(() => null);
+    // Find the Message element — LinkedIn may render it as <button> or <a>
+    // Try button first (aria-label), then fall back to anchor with "Message" href
+    await page.waitForSelector('button[aria-label*="Message"], a:has-text("Message")', { timeout: 10000 }).catch(() => null);
+
+    // Strategy 1: <button> with aria-label containing "Message"
+    let messageClicked = false;
     const msgBtns = await page.$$('button[aria-label*="Message"]');
-    let messageBtn = null;
     for (const btn of msgBtns) {
       if (await btn.isVisible()) {
-        messageBtn = btn;
+        await btn.scrollIntoViewIfNeeded();
+        await humanDelay(500, 1000);
+        await btn.click();
+        messageClicked = true;
         break;
       }
     }
-    if (!messageBtn) {
-      logger.warn('No visible Message button on profile', { profileUrl });
+
+    // Strategy 2: <a> tag with text "Message" — extract href and navigate directly
+    // (clicking the anchor fails because LinkedIn overlays intercept pointer events)
+    if (!messageClicked) {
+      const msgLinks = await page.$$('a');
+      for (const link of msgLinks) {
+        const text = await link.textContent().catch(() => '');
+        if (text && text.trim() === 'Message' && await link.isVisible()) {
+          const href = await link.getAttribute('href');
+          if (href) {
+            const composeUrl = href.startsWith('http') ? href : `https://www.linkedin.com${href}`;
+            logger.info('Navigating to compose URL', { profileUrl });
+            await page.goto(composeUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+            messageClicked = true;
+          }
+          break;
+        }
+      }
+    }
+
+    if (!messageClicked) {
+      logger.warn('No visible Message button or link on profile', { profileUrl });
       return false;
     }
 
-    await messageBtn.scrollIntoViewIfNeeded();
-    await humanDelay(500, 1000);
-    await messageBtn.click();
     await humanDelay(2000, 3000);
 
-    // Wait for compose box to appear
-    const composeBox = await page.waitForSelector('div[role="textbox"][contenteditable="true"]', { timeout: 10000 }).catch(() => null);
+    // Wait for compose box — could be an overlay or the /messaging/compose/ page
+    const composeBox = await page.waitForSelector('div[role="textbox"][contenteditable="true"]', { timeout: 15000 }).catch(() => null);
     if (!composeBox) {
       logger.warn('Message compose box not found', { profileUrl });
       return false;
